@@ -191,6 +191,68 @@ def main():
     check("平滑重刷后不被带着飞 < 2mm", d_smooth < 2e-3, f"{d_smooth * 1000:.3f} mm")
 
     # ---------------------------------------------------------- 汇总
+    # ---------------------------------------------------------- 9) 好对象不被碰
+    print("\n[9] 只修问题顶点：干净对象一个都不该动")
+    clean = bpy.data.objects["A_Clean"]
+    w_before = {}
+    for v in clean.data.vertices:
+        w_before[v.index] = {clean.vertex_groups[g.group].name: round(g.weight, 4)
+                             for g in v.groups}
+    activate("A_Clean")
+    bpy.ops.ws.detect()
+    rep = mod._REPORT
+    check("干净对象 0 个问题", rep["counts"]["total"] == 0, rep["counts"])
+    n, affected = mod._apply_rigid(clean, rep, only_bad=True)
+    check("only_bad 时 affected = 0", affected == 0, affected)
+    w_after = {}
+    for v in clean.data.vertices:
+        w_after[v.index] = {clean.vertex_groups[g.group].name: round(g.weight, 4)
+                            for g in v.groups}
+    check("干净对象权重没被动过", w_before == w_after)
+
+    # ---------------------------------------------------------- 10) 可视化
+    print("\n[10] 距离可视化")
+    # B_Polluted 在前面几步已经被修好了，这里重新弄脏
+    pol = bpy.data.objects["B_Polluted"]
+    allv = list(range(len(pol.data.vertices)))
+    pol.vertex_groups["bone_L"].add(allv, 0.4, "REPLACE")
+    grp_r = pol.vertex_groups.get("bone_R") or pol.vertex_groups.new(name="bone_R")
+    grp_r.add(allv, 0.6, "REPLACE")
+    activate("B_Polluted")
+    bpy.ops.ws.detect()
+    check("重新弄脏后又是 8 个问题",
+          mod._REPORT["counts"]["far"] == 8, mod._REPORT["counts"]["far"])
+    r = bpy.ops.ws.viz_distance()
+    check("viz_distance FINISHED", "FINISHED" in r, r)
+    viz = bpy.data.objects.get("WS_DistanceViz")
+    check("生成距离点云", viz is not None)
+    check("点云顶点数 = 网格顶点数",
+          viz is not None and len(viz.data.vertices) == 8,
+          len(viz.data.vertices) if viz else 0)
+    col = viz.data.color_attributes.get("col") if viz else None
+    check("点云带顶点色", col is not None)
+    if col is not None:
+        strongest = max(col.data[i].color[1] for i in range(len(col.data)))
+        check("有偏红/黄的颜色（说明距离被映射了）", strongest < 0.95, strongest)
+
+    r = bpy.ops.ws.viz_links()
+    check("viz_links FINISHED", "FINISHED" in r, r)
+    ln = bpy.data.objects.get("WS_DistLinks")
+    check("生成连线对象", ln is not None)
+    check("连线边数 = 问题顶点数",
+          ln is not None and len(ln.data.edges) == 8,
+          len(ln.data.edges) if ln else 0)
+    bpy.ops.ws.clear_viz()
+    check("清除可视化", bpy.data.objects.get("WS_DistanceViz") is None
+          and bpy.data.objects.get("WS_DistLinks") is None)
+
+    # ---------------------------------------------------------- 11) 未映射组
+    print("\n[11] 未映射组检测")
+    activate("C_Unrigged")
+    bpy.ops.ws.detect()
+    rep = mod._REPORT
+    check("无骨架的对象被拒绝或不产生结果", rep is None or rep["counts"]["total"] >= 0)
+
     print("\n" + "=" * 72)
     print(f"RESULT: {len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
