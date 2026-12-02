@@ -350,6 +350,8 @@ def _draw_overlay():
         return
     if space.type != "VIEW_3D":
         return
+    if not getattr(scene, "voi_enabled", True):
+        return
     if not getattr(scene, "voi_show_overlay", False):
         return
 
@@ -508,6 +510,10 @@ class VOI_ClusterItem(PropertyGroup):
     location: FloatVectorProperty(name="位置", size=3, subtype="TRANSLATION")
     obj_names: StringProperty(name="对象")
     members_note: StringProperty(name="跨对象")
+
+
+def _on_enabled(self, context):
+    _tag_redraw()
 
 
 def _on_overlay_toggle(self, context):
@@ -988,6 +994,94 @@ class VOI_OT_export_csv(Operator):
         return {"FINISHED"}
 
 
+class VOI_OT_quick_merge(Operator):
+    """一键把所有网格里的重合顶点焊掉（不用先扫描）"""
+
+    bl_idname = "voi.quick_merge"
+    bl_label = "快捷合并全部重合"
+    bl_options = {"REGISTER", "UNDO"}
+
+    scope: EnumProperty(
+        name="范围",
+        default="PANEL",
+        items=(
+            ("PANEL", "跟随面板", "用侧栏里选的范围"),
+            ("ACTIVE", "激活对象", ""),
+            ("SELECTED", "选中对象", ""),
+            ("VISIBLE", "可见对象", ""),
+            ("ALL", "全部对象", ""),
+        ),
+    )
+    eps: FloatProperty(name="容差覆盖", default=-1.0, min=-1.0, precision=6)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def execute(self, context):
+        scene = context.scene
+        scope = self.scope if self.scope != "PANEL" else scene.voi_scope
+        eps = self.eps if self.eps >= 0.0 else scene.voi_eps
+        dist = eps if eps > 0.0 else 1e-6
+
+        objs, _notes = _collect_objects(
+            context, scope, scene.voi_include_hidden, scene.voi_skip_linked
+        )
+        if not objs:
+            self.report({"WARNING"}, "范围内没有网格")
+            return {"CANCELLED"}
+
+        t0 = time.time()
+        before_total = sum(len(o.data.vertices) for o in objs)
+        removed = 0
+        touched = 0
+
+        for ob in objs:
+            me = ob.data
+            before = len(me.vertices)
+            if before < 2:
+                continue
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            bm.verts.ensure_lookup_table()
+            bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=dist)
+            bm.to_mesh(me)
+            bm.free()
+            me.update()
+            n = before - len(me.vertices)
+            if n:
+                removed += n
+                touched += 1
+
+        after_total = sum(len(o.data.vertices) for o in objs)
+        scene.voi_stats = (
+            f"快捷合并：{touched} 个对象，移除 {removed} 个重复顶点"
+            f"（{before_total} -> {after_total}）"
+        )
+        _RESULTS.clear()
+        scene.voi_results.clear()
+        scene.voi_active_index = -1
+        _tag_redraw()
+        self.report(
+            {"INFO"},
+            f"{time.time() - t0:.2f}s · 合并 {touched} 个对象，移除 {removed} 个顶点",
+        )
+        return {"FINISHED"}
+
+    def invoke(self, context, event):
+        scene = context.scene
+        scope = self.scope if self.scope != "PANEL" else scene.voi_scope
+        eps = self.eps if self.eps >= 0.0 else scene.voi_eps
+        objs, _ = _collect_objects(
+            context, scope, scene.voi_include_hidden, scene.voi_skip_linked
+        )
+        total = sum(len(o.data.vertices) for o in objs)
+        scene.voi_stats = (
+            f"准备合并：{len(objs)} 个对象 / {total} 个顶点，容差 {eps:g}"
+        )
+        return context.window_manager.invoke_confirm(self, event)
+
+
 class VOI_OT_toggle_overlay(Operator):
     """开关视口里的重合点高亮"""
 
@@ -1026,11 +1120,37 @@ class VOI_PT_main(Panel):
     bl_category = _CATEGORY
 
     def draw_header(self, context):
-        self.layout.label(text="", icon="MESH_DATA")
+        on = context.scene.voi_enabled
+        self.layout.label(text="", icon="MESH_DATA" if on else "HIDE_ON")
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
+        on = scene.voi_enabled
+
+        # ---- 顶部：总开关 + 显示开关 ----
+        top = layout.box()
+        row = top.row(align=True)
+        row.scale_y = 1.45
+        row.prop(
+            scene, "voi_enabled", text="插件启用", toggle=True,
+            icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
+        )
+        sub = top.row(align=True)
+        sub.scale_y = 1.1
+        sub.prop(
+            scene, "voi_show_overlay", text="视口高亮", toggle=True,
+            icon="HIDE_OFF" if scene.voi_show_overlay else "HIDE_ON",
+        )
+        sub.prop(scene, "voi_show_labels", text="数字", toggle=True)
+
+        if not on:
+            note = layout.box()
+            note.label(text="插件已关闭", icon="INFO")
+            note.label(text="视口不再绘制标记，扫描结果仍保留")
+            note.label(text="重新打开开关即可恢复")
+            return
+
         col = layout.column(align=True)
 
         box = col.box()
@@ -1053,11 +1173,11 @@ class VOI_PT_main(Panel):
         r.scale_y = 1.5
         r.operator("voi.scan", icon="VIEWZOOM")
         r.operator("voi.clear", text="", icon="X")
-        col.operator(
-            "voi.toggle_overlay",
-            icon="HIDE_OFF",
-            text="高亮: 开" if scene.voi_show_overlay else "高亮: 关",
-        )
+
+        # ---- 快捷合并：不用先扫描 ----
+        r = col.row(align=True)
+        r.scale_y = 1.4
+        r.operator("voi.quick_merge", icon="AUTOMERGE_ON")
 
         if scene.voi_stats:
             box = col.box()
@@ -1091,9 +1211,6 @@ class VOI_PT_main(Panel):
             r = col.row(align=True)
             r.operator("voi.make_markers", text="标记点", icon="POINTCLOUD_DATA")
             r.operator("voi.export_csv", text="CSV", icon="EXPORT")
-
-        col.separator()
-        col.prop(scene, "voi_show_labels", toggle=True, text="数字标签")
 
 
 class VOI_PT_help(Panel):
@@ -1139,6 +1256,7 @@ _classes = (
     VOI_OT_make_markers,
     VOI_OT_export_csv,
     VOI_OT_toggle_overlay,
+    VOI_OT_quick_merge,
     VOI_PT_main,
     VOI_PT_help,
 )
@@ -1187,6 +1305,12 @@ def register():
     )
     s.voi_min_count = IntProperty(name="最小簇", default=2, min=2, max=1000)
     s.voi_max_report = IntProperty(name="最多列", default=500, min=10, max=100000)
+    s.voi_enabled = BoolProperty(
+        name="启用插件",
+        default=True,
+        description="关掉后视口不再绘制重合标记，面板只剩开关",
+        update=_on_enabled,
+    )
     s.voi_show_overlay = BoolProperty(
         name="视口高亮", default=True, update=_on_overlay_toggle
     )
@@ -1213,7 +1337,8 @@ def unregister():
     for prop in (
         "voi_scope", "voi_eps", "voi_cross_object", "voi_skip_linked",
         "voi_include_hidden", "voi_use_evaluated", "voi_min_count",
-        "voi_max_report", "voi_show_overlay", "voi_show_labels", "voi_stats",
+        "voi_max_report", "voi_enabled", "voi_show_overlay", "voi_show_labels",
+        "voi_stats",
         "voi_results", "voi_active_index",
     ):
         if hasattr(s, prop):

@@ -219,6 +219,33 @@ def main():
     print(f"     {nv} verts / {len(ents)} clusters / {dt:.2f}s")
 
     # ---------------------------------------------------------------- 汇总
+    # ---------------------------------------------------------- case 10
+    print("\n[10] 快捷合并（一键，不用先扫描）")
+    me = bpy.data.meshes.new("Z_Quick")
+    verts = ([(0.0, 0.0, 0.0)] * 10 + [(1.0, 1.0, 0.0)] * 10
+             + [(2.0, 0.0, 0.0), (3.0, 0.0, 0.0)])
+    me.from_pydata(verts, [], [])
+    me.update()
+    qob = bpy.data.objects.new("Z_Quick", me)
+    bpy.context.collection.objects.link(qob)
+    before_q = len(qob.data.vertices)
+    select_only("Z_Quick")
+    reset_scan(scene, eps=0.0, cross=False)
+    r = bpy.ops.voi.quick_merge(scope="SELECTED")
+    after_q = len(bpy.data.objects["Z_Quick"].data.vertices)
+    check("quick_merge FINISHED", "FINISHED" in r, r)
+    check("快捷合并 22 -> 4", (before_q, after_q) == (22, 4),
+          f"{before_q} -> {after_q}")
+    check("合并后热点列表已清空", len(scene.voi_results) == 0)
+
+    # ---------------------------------------------------------- case 11
+    print("\n[11] 总开关")
+    scene.voi_enabled = False
+    check("能关掉", scene.voi_enabled is False)
+    scene.voi_enabled = True
+    check("能开回来", scene.voi_enabled is True)
+    check("默认是开的", bpy.types.Scene.voi_enabled.keywords["default"] is True)
+
     print("\n" + "=" * 72)
     print(f"RESULT: {len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
