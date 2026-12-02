@@ -159,6 +159,65 @@ def _closest_on_segment(p, a, b):
     t = float(np.clip(((p - a) @ ab) / denom, 0.0, 1.0))
     return a + t * ab
 
+# --- Rigify / 通用命名解析 + 连通块 ---
+
+import re as _re
+
+_SIDE_RE = _re.compile(r"\.([LR])(?:\.\d+)?$")
+
+
+def _bone_side(name):
+    """DEF-hand.L -> 'L' ; DEF-shin.R.001 -> 'R' ; DEF-spine.006 -> None"""
+    m = _SIDE_RE.search(name)
+    return m.group(1) if m else None
+
+
+def _bone_base(name):
+    """DEF-upper_arm.R.001 -> 'upper_arm'"""
+    n = name
+    for p in ("DEF-", "MCH-", "ORG-"):
+        if n.startswith(p):
+            n = n[len(p):]
+    n = _re.sub(r"\.([LR])(?:\.\d+)?$", "", n)
+    return _re.sub(r"\.\d+$", "", n)
+
+
+def _is_rigify(arm):
+    n = sum(1 for b in arm.data.bones if b.name.startswith("DEF-"))
+    return n >= 5
+
+
+def _mesh_islands(me):
+    """连通块（按边连接）"""
+    n = len(me.vertices)
+    if n == 0:
+        return []
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    if len(me.edges):
+        e = np.empty(len(me.edges) * 2, dtype=np.int32)
+        me.edges.foreach_get("vertices", e)
+        for a, b in e.reshape(-1, 2):
+            union(int(a), int(b))
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
+
 
 # ---------------------------------------------------------------------------
 # 权重读写
@@ -724,6 +783,7 @@ class WS_OT_auto_rebuild(Operator):
         t0 = time.time()
         ratio_th = max(0.05, min(1.0, scene.ws_rigid_ratio))
         report = []
+        rigify_mode = None
 
         for ob in targets:
             arm = _armature_of(ob)
@@ -735,50 +795,100 @@ class WS_OT_auto_rebuild(Operator):
             n = len(coords)
             if n == 0:
                 continue
+            if rigify_mode is None:
+                rigify_mode = _is_rigify(arm)
 
             D = _dist_matrix(coords, segs)
-            nearest = np.argmin(D, axis=1)
-            counts = np.bincount(nearest, minlength=len(segs))
-            top = int(np.argmax(counts))
-            ratio = counts[top] / n
+            islands = _mesh_islands(ob.data)
+
+            # 每块的主导骨骼
+            infos = []
+            for idx in islands:
+                sub = D[idx]
+                near = np.argmin(sub, axis=1)
+                cnt = np.bincount(near, minlength=len(segs))
+                top = int(np.argmax(cnt))
+                infos.append({
+                    "idx": idx, "top": top,
+                    "ratio": cnt[top] / len(idx),
+                    "D": sub,
+                })
+
+            # 对象级主导
+            all_near = np.argmin(D, axis=1)
+            all_cnt = np.bincount(all_near, minlength=len(segs))
+            obj_top = int(np.argmax(all_cnt))
+            obj_ratio = all_cnt[obj_top] / n
+
+            # 左右对称对：两块的主导骨骼 base 相同、side 互补
+            buckets = {}
+            if rigify_mode:
+                for k, it in enumerate(infos):
+                    sd = _bone_side(names[it["top"]])
+                    if sd:
+                        buckets.setdefault(_bone_base(names[it["top"]]), {})[sd] = k
+            paired = set()
+            pairs = []
+            for base, d in buckets.items():
+                if "L" in d and "R" in d:
+                    paired.update((d["L"], d["R"]))
+                    pairs.append(base)
+
+            W = np.zeros((n, len(names)), dtype=np.float64)
+            tags = []
+
+            for k, it in enumerate(infos):
+                idx = it["idx"]
+                if k in paired:
+                    # 对称对 -> 各自刚性
+                    W[idx] = 0.0
+                    W[idx, it["top"]] = 1.0
+                    tags.append(f"{names[it['top']]}(对称)")
+                elif obj_ratio >= ratio_th:
+                    # 整件主导够强 -> 全对象统一刚性
+                    W[idx] = 0.0
+                    W[idx, obj_top] = 1.0
+                elif it["ratio"] >= ratio_th:
+                    W[idx] = 0.0
+                    W[idx, it["top"]] = 1.0
+                else:
+                    # 块内按距离平滑
+                    kk = max(1, min(scene.ws_keep_infl, len(names)))
+                    order = np.argsort(it["D"], axis=1)[:, :kk]
+                    dsel = np.take_along_axis(it["D"], order, axis=1)
+                    sigma = scene.ws_sigma
+                    if sigma <= 0:
+                        w = 1.0 / (dsel + 1e-5) ** 2
+                    else:
+                        w = np.exp(-(dsel / sigma) ** 2)
+                    w /= np.sum(w, axis=1, keepdims=True)
+                    W[idx] = 0.0
+                    for a, vi in enumerate(idx):
+                        W[int(vi), order[a]] = w[a]
 
             _snapshot(ob)
-
-            if ratio >= ratio_th:
-                W = np.zeros((n, len(names)), dtype=np.float64)
-                W[:, top] = 1.0
-                mode = "刚性"
-                desc = names[top]
-            else:
-                k = max(1, min(scene.ws_keep_infl, len(names)))
-                idx = np.argsort(D, axis=1)[:, :k]
-                dsel = np.take_along_axis(D, idx, axis=1)
-                sigma = scene.ws_sigma
-                if sigma <= 0:
-                    w = 1.0 / (dsel + 1e-5) ** 2
-                else:
-                    w = np.exp(-(dsel / sigma) ** 2)
-                w /= np.sum(w, axis=1, keepdims=True)
-                W = np.zeros((n, len(names)), dtype=np.float64)
-                rows = np.repeat(np.arange(n)[:, None], k, axis=1)
-                W[rows, idx] = w
-                mode = "平滑"
-                order = np.argsort(-counts)[:2]
-                desc = " + ".join(names[i] for i in order if counts[i] > 0)
-
             _write_weights(ob, names, W, unassign_others=True)
-            report.append((ob.name, mode, desc, round(ratio, 2)))
+
+            mode = "刚性" if (paired or obj_ratio >= ratio_th or
+                             all(it["ratio"] >= ratio_th for it in infos)) else "混合"
+            main_bone = names[obj_top] if obj_ratio >= ratio_th else (
+                "/".join(sorted({names[it["top"]] for it in infos}))[:28])
+            report.append((ob.name, mode, main_bone,
+                           round(obj_ratio, 2), len(islands),
+                           pairs[:2]))
 
         if not report:
             self.report({"WARNING"}, "没有可处理的对象")
             return {"CANCELLED"}
 
         scene.ws_stats = (
-            f"已重刷 {len(report)} 件：" +
-            "　".join(f"{nm}→{md}" for nm, md, _d, _r in report)
+            f"已重刷 {len(report)} 件" +
+            ("（Rigify 模式：左右对称已拆分）" if rigify_mode else "") +
+            "：" + "　".join(f"{nm}→{md}" for nm, md, *_ in report)
         )
-        for nm, md, desc, r in report:
-            _log(f"  {nm:<14} {md}  {desc}  (主导占比 {r})")
+        for nm, md, desc, r, nisl, prs in report:
+            extra = f" 对称对={prs}" if prs else ""
+            _log(f"  {nm:<14} {md}  {desc}  (主导 {r}, {nisl}块){extra}")
         _log(scene.ws_stats)
         _tag_redraw()
         self.report({"INFO"}, f"{time.time()-t0:.2f}s · {scene.ws_stats}")
