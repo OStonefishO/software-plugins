@@ -6,8 +6,9 @@
 |---|---|---|---|
 | [顶点重合排查](blender/vertex_overlap_inspector/) | 找出模型里哪些位置叠了一堆顶点 | 1.0.0 | `N` → 顶点重合 |
 | [骨骼接缝连接](blender/bone_seam_linker/) | 绑骨后分块身体不散架，随时可关 | 1.0.0 | `N` → 接缝连接 |
+| [权重净化器](blender/weight_sanitizer/) | 查权重污染并按距离重刷，杜绝部位被带着飞 | 1.0.0 | `N` → 权重净化 |
 
-两个都是单文件 addon，不动你的资产结构，随时能关、能清。
+三个都是单文件 addon，不动你的资产结构，随时能关、能清。
 
 ---
 
@@ -41,10 +42,14 @@ blender/
 │  ├─ vertex_overlap_inspector.py
 │  ├─ README.md
 │  └─ test/                      测试项目 + 28 条断言
-└─ bone_seam_linker/             骨骼接缝连接
-   ├─ bone_seam_linker.py
+├─ bone_seam_linker/             骨骼接缝连接
+│  ├─ bone_seam_linker.py
+│  ├─ README.md
+│  └─ test/                      测试项目 + 21 条断言 + 对比渲染
+└─ weight_sanitizer/             权重净化器
+   ├─ weight_sanitizer.py
    ├─ README.md
-   └─ test/                      测试项目 + 21 条断言 + 对比渲染
+   └─ test/                      测试项目 + 17 条断言 + 对比渲染
 ```
 
 ## 许可证

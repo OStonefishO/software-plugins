@@ -6,8 +6,9 @@ Blender 插件，一个目录一个插件。都是单文件 addon，装完就在
 |---|---|---|---|
 | `vertex_overlap_inspector/` | 顶点重合排查 | 顶点重合 | 模型里到处是重复顶点，法线断、着色出硬边、导出体积虚高 |
 | `bone_seam_linker/` | 骨骼接缝连接 | 接缝连接 | 分块身体刚性绑骨，一摆姿势就裂开散架 |
+| `weight_sanitizer/` | 权重净化器 | 权重净化 | 顶点权重混入远处骨骼，摆姿势时不相干部位被带着飞 |
 
-两个插件互不依赖，可以单独装。
+三个插件互不依赖，可以单独装。
 
 ## 公共约定
 
@@ -28,6 +29,10 @@ blender -b --factory-startup blender/vertex_overlap_inspector/test/test_project.
 # 接缝连接
 blender -b --factory-startup blender/bone_seam_linker/test/test_project.blend \
     --python blender/bone_seam_linker/test/run_tests.py
+
+# 权重净化器
+blender -b --factory-startup blender/weight_sanitizer/test/test_project.blend \
+    --python blender/weight_sanitizer/test/run_tests.py
 ```
 
 测试项目都是脚本生成的（`make_test_scene.py`），几何参数和预期值写在文件头注释里，
