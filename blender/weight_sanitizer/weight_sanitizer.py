@@ -1046,7 +1046,7 @@ class WS_PT_main(Panel):
         r = box.row(align=True)
         r.prop(scene, "ws_keep_infl", text="影响数")
         r.prop(scene, "ws_sigma", text="衰减 σ")
-        box.operator("ws.rebuild_smooth", icon="SMOOTH")
+        box.operator("ws.rebuild_smooth", icon="MOD_SMOOTH")
 
         col.separator()
         r = col.row(align=True)
@@ -1074,7 +1074,7 @@ class WS_PT_help(Panel):
         col.separator()
         col.label(text="清理远端  最保守，保留原权重只砍远端", icon="BRUSH_DATA")
         col.label(text="重刷刚性  每点只认最近骨头，适合分块", icon="BONE_DATA")
-        col.label(text="重刷平滑  最近 K 根按距离衰减，适合连续网格", icon="SMOOTH")
+        col.label(text="重刷平滑  最近 K 根按距离衰减，适合连续网格", icon="MOD_SMOOTH")
         col.separator()
         col.label(text="默认只修有问题的顶点，好区域一根手指都不碰", icon="CHECKMARK")
         col.label(text="每次重刷前都会快照，[还原权重] 可回退", icon="LOOP_BACK")
