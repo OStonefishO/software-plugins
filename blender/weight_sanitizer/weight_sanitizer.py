@@ -690,6 +690,104 @@ class WS_OT_rebuild_rigid(Operator):
         return context.window_manager.invoke_confirm(self, event)
 
 
+class WS_OT_auto_rebuild(Operator):
+    """选中一个或多个网格，一键按「部位」重刷权重。
+
+    每个对象单独判断：
+      * 主导骨骼占比 >= 刚性阈值 -> 整件 100% 绑这根（纸片/硬片，不撕）
+      * 否则                        -> 最近 K 根按距离平滑（跨关节的连续几何，能弯）
+    """
+
+    bl_idname = "ws.auto_rebuild"
+    bl_label = "一键重刷选中物体"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode not in {"OBJECT", "POSE"}:
+            return False
+        return any(
+            o.type == "MESH" and _armature_of(o) is not None
+            for o in context.selected_objects
+        )
+
+    def execute(self, context):
+        scene = context.scene
+        targets = [
+            o for o in context.selected_objects
+            if o.type == "MESH" and _armature_of(o) is not None
+        ]
+        if not targets:
+            self.report({"WARNING"}, "选中的对象里没有带骨架的网格")
+            return {"CANCELLED"}
+
+        t0 = time.time()
+        ratio_th = max(0.05, min(1.0, scene.ws_rigid_ratio))
+        report = []
+
+        for ob in targets:
+            arm = _armature_of(ob)
+            segs = _bone_segments(arm)
+            if not segs:
+                continue
+            names = [x[0] for x in segs]
+            coords = _world_coords(ob)
+            n = len(coords)
+            if n == 0:
+                continue
+
+            D = _dist_matrix(coords, segs)
+            nearest = np.argmin(D, axis=1)
+            counts = np.bincount(nearest, minlength=len(segs))
+            top = int(np.argmax(counts))
+            ratio = counts[top] / n
+
+            _snapshot(ob)
+
+            if ratio >= ratio_th:
+                W = np.zeros((n, len(names)), dtype=np.float64)
+                W[:, top] = 1.0
+                mode = "刚性"
+                desc = names[top]
+            else:
+                k = max(1, min(scene.ws_keep_infl, len(names)))
+                idx = np.argsort(D, axis=1)[:, :k]
+                dsel = np.take_along_axis(D, idx, axis=1)
+                sigma = scene.ws_sigma
+                if sigma <= 0:
+                    w = 1.0 / (dsel + 1e-5) ** 2
+                else:
+                    w = np.exp(-(dsel / sigma) ** 2)
+                w /= np.sum(w, axis=1, keepdims=True)
+                W = np.zeros((n, len(names)), dtype=np.float64)
+                rows = np.repeat(np.arange(n)[:, None], k, axis=1)
+                W[rows, idx] = w
+                mode = "平滑"
+                order = np.argsort(-counts)[:2]
+                desc = " + ".join(names[i] for i in order if counts[i] > 0)
+
+            _write_weights(ob, names, W, unassign_others=True)
+            report.append((ob.name, mode, desc, round(ratio, 2)))
+
+        if not report:
+            self.report({"WARNING"}, "没有可处理的对象")
+            return {"CANCELLED"}
+
+        scene.ws_stats = (
+            f"已重刷 {len(report)} 件：" +
+            "　".join(f"{nm}→{md}" for nm, md, _d, _r in report)
+        )
+        for nm, md, desc, r in report:
+            _log(f"  {nm:<14} {md}  {desc}  (主导占比 {r})")
+        _log(scene.ws_stats)
+        _tag_redraw()
+        self.report({"INFO"}, f"{time.time()-t0:.2f}s · {scene.ws_stats}")
+        return {"FINISHED"}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+
 class WS_OT_rebuild_smooth(Operator):
     """温和修复：最近 K 根骨骼按距离衰减分配权重"""
 
@@ -924,10 +1022,22 @@ class WS_PT_main(Panel):
         tip.scale_y = 0.8
         tip.label(text="绿 近　黄 中　红 远（按到最近骨骼的距离）")
 
+        # ---- 一键重刷（不需要先检测）----
+        col.separator()
+        big = col.box()
+        big.label(text="一键重刷（不用先检测）", icon="AUTOMERGE_ON")
+        r = big.row(align=True)
+        r.scale_y = 1.6
+        r.operator("ws.auto_rebuild", icon="MOD_VERTEX_WEIGHT")
+        big.prop(scene, "ws_rigid_ratio", text="刚性阈值", slider=True)
+        tip = big.column(align=True)
+        tip.scale_y = 0.8
+        tip.label(text="选中多个部件 → 一次刷完，每件自动判断刚性/平滑")
+
         # ---- 修复区 ----
         col.separator()
         box = col.box()
-        box.label(text="重刷（先检测）", icon="MOD_VERTEX_WEIGHT")
+        box.label(text="精细修复（先检测）", icon="MOD_VERTEX_WEIGHT")
         box.prop(scene, "ws_only_bad", toggle=True,
                  text="只修有问题的顶点（推荐）")
         box.scale_y = 1.25
@@ -982,6 +1092,7 @@ _classes = (
     WS_OT_clean,
     WS_OT_rebuild_rigid,
     WS_OT_rebuild_smooth,
+    WS_OT_auto_rebuild,
     WS_OT_restore,
     WS_OT_viz_distance,
     WS_OT_viz_links,
@@ -1016,6 +1127,10 @@ def register():
         name="衰减 σ", default=0.0, min=0.0, precision=4, subtype="DISTANCE",
         description="平滑重刷的高斯半径。0 = 自动按模型尺寸推算",
     )
+    s.ws_rigid_ratio = FloatProperty(
+        name="刚性阈值", default=0.35, min=0.05, max=1.0,
+        description="某个骨骼占了对象这么多顶点，就整件刚性绑它；低于这个值按距离平滑",
+    )
     s.ws_only_bad = BoolProperty(
         name="只修问题顶点", default=True,
         description="只重写被判定有问题的顶点，其余保留原权重。关掉会重刷整个网格",
@@ -1045,7 +1160,7 @@ def unregister():
     s = bpy.types.Scene
     for prop in (
         "ws_max_infl", "ws_far_ratio", "ws_far_margin", "ws_keep_infl",
-        "ws_sigma", "ws_only_bad", "ws_show_markers", "ws_viz_max",
+        "ws_sigma", "ws_rigid_ratio", "ws_only_bad", "ws_show_markers", "ws_viz_max",
         "ws_viz_limit", "ws_stats", "ws_issues", "ws_issues_idx",
     ):
         if hasattr(s, prop):
