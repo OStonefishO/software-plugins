@@ -1495,6 +1495,418 @@ def _menu_func(self, context):
 # 面板
 # ---------------------------------------------------------------------------
 
+
+
+# ===========================================================================
+# 世界环境支持
+# ===========================================================================
+#
+# 物体材质是"贴在被观察的东西上"，World 是"包住整个场景的壳"。
+# 同一套风格名，World 这边要用完全不同的节点结构：
+#   - 输出是 ShaderNodeOutputWorld（不是 OutputMaterial）
+#   - 用 Background 节点（不是 Emission/Principled）
+#   - 坐标用 Generated（在 World 里它表示"视线方向"，-1~1）
+#
+# 所以这里单独写一套 _w_* 生成器，只在名字上和 47 种风格对齐。
+
+def _w_out(nt, loc=(900, 0)):
+    return _add(nt, "ShaderNodeOutputWorld", loc)
+
+
+def _w_bg(nt, loc=(600, 0), strength=1.0):
+    n = _add(nt, "ShaderNodeBackground", loc)
+    _set(n, "Strength", strength)
+    return n
+
+
+def _w_vgrad(nt, bg, stops, interp="EASE", from_min=-1.0, from_max=1.0):
+    """上下渐变天空：Generated.Z 作为竖直方向"""
+    tc = _add(nt, "ShaderNodeTexCoord", (-1100, 0))
+    sep = _add(nt, "ShaderNodeSeparateXYZ", (-900, 0))
+    _link(nt, tc.outputs["Generated"], sep.inputs["Vector"])
+
+    mr = _add(nt, "ShaderNodeMapRange", (-700, 0))
+    _set(mr, "From Min", from_min)
+    _set(mr, "From Max", from_max)
+    _link(nt, sep.outputs["Z"], mr.inputs["Value"])
+
+    rp = _ramp(nt, (-450, 0), stops, interp)
+    _link(nt, mr.outputs["Result"], rp.inputs["Fac"])
+    _link(nt, rp.outputs["Color"], bg.inputs["Color"])
+    return rp
+
+
+def _w_cloud(nt, bg, sky_stops, cloud_stops, scale=2.6, cover=0.5):
+    """渐变天空 + 噪波云层"""
+    rp = _w_vgrad(nt, bg, sky_stops)
+    tc = _add(nt, "ShaderNodeTexCoord", (-1100, -400))
+    nz = _noise(nt, (-880, -400), scale, 5.0, 0.62)
+    _link(nt, tc.outputs["Generated"], nz.inputs["Vector"])
+    cr = _ramp(nt, (-640, -400), cloud_stops, "EASE")
+    _link(nt, nz.outputs["Fac"], cr.inputs["Fac"])
+
+    mx = _mix(nt, (-180, -120), "MIX", cover)
+    _link(nt, rp.outputs["Color"], mx.inputs[MIX_A])
+    _link(nt, cr.outputs["Color"], mx.inputs[MIX_B])
+    _link(nt, mx.outputs[2], bg.inputs["Color"])
+    return rp
+
+
+def _w_stars(nt, bg, sky_stops, star_color=(1, 1, 1, 1), density=0.985):
+    """暗色天幕 + 星点"""
+    rp = _w_vgrad(nt, bg, sky_stops)
+    tc = _add(nt, "ShaderNodeTexCoord", (-1100, -400))
+    wn = _add(nt, "ShaderNodeTexWhiteNoise", (-880, -400))
+    wn.noise_dimensions = "3D"
+    _link(nt, tc.outputs["Generated"], wn.inputs["Vector"])
+    cr = _ramp(nt, (-640, -400),
+               [(density, (0, 0, 0, 1)), (0.9995, star_color)], "CONSTANT")
+    _link(nt, wn.outputs["Value"], cr.inputs["Fac"])
+
+    add = _add(nt, "ShaderNodeMix", (-180, -120))
+    add.data_type = "RGBA"
+    add.blend_type = "ADD"
+    add.inputs[MIX_F].default_value = 1.0
+    _link(nt, rp.outputs["Color"], add.inputs[MIX_A])
+    _link(nt, cr.outputs["Color"], add.inputs[MIX_B])
+    _link(nt, add.outputs[2], bg.inputs["Color"])
+    return rp
+
+
+def _w_solid(nt, bg, color, strength=1.0):
+    bg.inputs["Color"].default_value = color
+    _set(bg, "Strength", strength)
+
+
+# --- World 风格表：名字对齐 47 种里适合当天空的那些 ---
+
+def w_soft(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.42, 0.62, 0.88, 1)),
+                      (0.55, (0.75, 0.87, 0.97, 1)),
+                      (1.0, (0.98, 0.99, 1.0, 1))])
+
+
+def w_toon_ink(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.30, 0.42, 0.72, 1)),
+                      (0.48, (0.55, 0.72, 0.92, 1)),
+                      (0.52, (0.90, 0.94, 1.0, 1))], "CONSTANT")
+
+
+def w_watercolor(nt, bg):
+    _w_cloud(nt, bg,
+             [(0.0, (0.55, 0.72, 0.95, 1)), (1.0, (0.97, 0.98, 1.0, 1))],
+             [(0.35, (0.80, 0.88, 0.97, 1)), (0.7, (1.0, 1.0, 1.0, 1))],
+             scale=1.8, cover=0.55)
+
+
+def w_inkwash(nt, bg):
+    _w_cloud(nt, bg,
+             [(0.0, (0.72, 0.73, 0.70, 1)), (1.0, (0.95, 0.95, 0.93, 1))],
+             [(0.28, (0.55, 0.56, 0.54, 1)), (0.72, (1.0, 1.0, 1.0, 1))],
+             scale=2.2, cover=0.6)
+
+
+def w_qinglv(nt, bg):
+    # 青绿山水：整片天都是青绿调，只在下方更深，加一层云雾
+    _w_cloud(nt, bg,
+             [(0.0, (0.34, 0.52, 0.42, 1)),
+              (0.5, (0.50, 0.68, 0.56, 1)),
+              (1.0, (0.76, 0.86, 0.74, 1))],
+             [(0.32, (0.26, 0.44, 0.36, 1)), (0.74, (0.88, 0.94, 0.86, 1))],
+             scale=2.0, cover=0.45)
+
+
+def w_cyberpunk(nt, bg):
+    _w_stars(nt, bg, [(0.0, (0.10, 0.02, 0.28, 1)),
+                      (0.45, (0.30, 0.02, 0.42, 1)),
+                      (1.0, (0.02, 0.20, 0.38, 1))],
+             star_color=(1.0, 0.35, 0.85, 1), density=0.975)
+
+
+def w_gothic(nt, bg):
+    _w_cloud(nt, bg,
+             [(0.0, (0.03, 0.02, 0.05, 1)), (1.0, (0.14, 0.10, 0.18, 1))],
+             [(0.4, (0.02, 0.01, 0.03, 1)), (0.75, (0.20, 0.12, 0.22, 1))],
+             scale=3.2, cover=0.42)
+
+
+def w_fairy(nt, bg):
+    _w_cloud(nt, bg,
+             [(0.0, (0.62, 0.55, 0.90, 1)), (1.0, (1.0, 0.88, 0.95, 1))],
+             [(0.35, (0.80, 0.72, 0.98, 1)), (0.7, (1.0, 1.0, 0.96, 1))],
+             scale=1.6, cover=0.5)
+
+
+def w_glow(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.05, 0.08, 0.32, 1)),
+                      (0.5, (0.18, 0.30, 0.72, 1)),
+                      (1.0, (0.55, 0.35, 0.85, 1))])
+
+
+def w_warmcool(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.10, 0.25, 0.72, 1)),
+                      (0.5, (0.55, 0.55, 0.72, 1)),
+                      (1.0, (0.95, 0.52, 0.18, 1))])
+
+
+def w_retro90(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.28, 0.12, 0.46, 1)),
+                      (0.5, (0.85, 0.42, 0.32, 1)),
+                      (1.0, (0.98, 0.80, 0.36, 1))])
+
+
+def w_macaron(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.72, 0.62, 0.95, 1)),
+                      (0.55, (1.0, 0.78, 0.88, 1)),
+                      (1.0, (0.98, 0.95, 0.85, 1))])
+
+
+def w_morandi(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.52, 0.55, 0.54, 1)),
+                      (1.0, (0.78, 0.78, 0.74, 1))])
+
+
+def w_mono(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.06, 0.07, 0.12, 1)),
+                      (1.0, (0.82, 0.82, 0.80, 1))])
+
+
+def w_zen(nt, bg):
+    _w_vgrad(nt, bg, [(0.0, (0.58, 0.60, 0.56, 1)),
+                      (1.0, (0.80, 0.80, 0.76, 1))])
+
+
+def w_paper(nt, bg):
+    _w_solid(nt, bg, (0.93, 0.91, 0.86, 1), 1.0)
+
+
+def w_wasteland(nt, bg):
+    _w_cloud(nt, bg,
+             [(0.0, (0.62, 0.48, 0.30, 1)), (1.0, (0.86, 0.74, 0.52, 1))],
+             [(0.4, (0.48, 0.36, 0.24, 1)), (0.78, (0.92, 0.82, 0.62, 1))],
+             scale=2.4, cover=0.45)
+
+
+def w_sketch(nt, bg):
+    _w_solid(nt, bg, (0.94, 0.93, 0.90, 1), 1.0)
+
+
+# style_id -> World 生成函数
+WORLD_BUILDERS = {
+    "toon_soft":  w_soft,
+    "toon_ink":   w_toon_ink,
+    "toon_paint": w_watercolor,
+    "watercolor": w_watercolor,
+    "inkwash":    w_inkwash,
+    "qinglv":     w_qinglv,
+    "cyberpunk":  w_cyberpunk,
+    "gothic":     w_gothic,
+    "fairy":      w_fairy,
+    "glow":       w_glow,
+    "warmcool":   w_warmcool,
+    "retro90":    w_retro90,
+    "macaron":    w_macaron,
+    "morandi":    w_morandi,
+    "mono":       w_mono,
+    "zen":        w_zen,
+    "paper":      w_paper,
+    "wasteland":  w_wasteland,
+    "sketch":     w_sketch,
+}
+
+# 面板里 World 下拉用的清单（顺序按场景常见度）
+WORLD_ORDER = ["toon_soft", "toon_ink", "watercolor", "inkwash", "qinglv",
+               "cyberpunk", "gothic", "fairy", "glow", "warmcool",
+               "retro90", "macaron", "morandi", "mono", "zen", "paper",
+               "wasteland", "sketch"]
+
+
+def apply_world_style(style_id, strength=1.0, ambient=0.08, split=True):
+    """把风格套到当前场景的 World
+
+    关键：World 的 Background 同时是"背景色"和"环境光"。
+    浅色天空会让环境光变得极强，把卡通材质（Emission）整片推成纯白。
+
+    所以默认用 Light Path 拆成两路：
+        摄像机射线看到 -> 风格化的天空（亮、好看）
+        其它射线（漫反射反弹）-> 一个很暗的环境 Background（弱环境光）
+
+    这样天空亮但不污染物体颜色。split=False 时退回单路（旧行为）。
+    """
+    sc = bpy.context.scene
+    if sc.world is None:
+        sc.world = bpy.data.worlds.new("StyleForge_World")
+    w = sc.world
+    w.use_nodes = True
+    nt = w.node_tree
+    _clear(nt)
+
+    out = _w_out(nt, (1400, 0))
+    bg_sky = _w_bg(nt, (600, 120), strength=strength)
+
+    fn = WORLD_BUILDERS.get(style_id)
+    if fn is None:
+        _w_solid(nt, bg_sky, (0.05, 0.05, 0.06, 1), strength)
+    else:
+        try:
+            fn(nt, bg_sky)
+        except Exception as exc:
+            print(f"[SF] world {style_id} failed: {exc}")
+            _w_solid(nt, bg_sky, (0.6, 0.65, 0.7, 1), strength)
+    _set(bg_sky, "Strength", strength)
+
+    if not split:
+        _link(nt, bg_sky.outputs[0], out.inputs["Surface"])
+        return w
+
+    # 环境光那一路：暗、不参与看到
+    bg_amb = _w_bg(nt, (600, -260), strength=ambient)
+    bg_amb.inputs["Color"].default_value = (0.55, 0.62, 0.72, 1)
+
+    lp = _add(nt, "ShaderNodeLightPath", (350, -520))
+    mx = _mixs(nt, (1050, 0), 0.0)
+    _link(nt, lp.outputs["Is Camera Ray"], mx.inputs["Fac"])
+    _link(nt, bg_amb.outputs[0], mx.inputs[1])   # Fac=0：非相机射线 -> 弱环境
+    _link(nt, bg_sky.outputs[0], mx.inputs[2])   # Fac=1：相机射线 -> 天空
+    _link(nt, mx.outputs[0], out.inputs["Surface"])
+    return w
+
+
+def _all_scene_meshes(context):
+    """场景里所有可见可渲染的网格（排除相机/灯光/空物体）"""
+    return [o for o in context.scene.objects
+            if o.type == "MESH" and not o.hide_render]
+
+
+# ---------------------------------------------------------------------------
+# 世界环境 Operator
+# ---------------------------------------------------------------------------
+
+class SF_OT_apply_world(Operator):
+    """把风格套到 World（天空/环境背景）"""
+
+    bl_idname = "sf.apply_world"
+    bl_label = "应用到世界"
+    bl_options = {"REGISTER", "UNDO"}
+
+    style: StringProperty(default="toon_soft")
+
+    def execute(self, context):
+        sc = context.scene
+        self.report({"INFO"}, f"世界已切换到 {self.style}（强度 {sc.sf_world_strength:.2f}）")
+        apply_world_style(self.style, sc.sf_world_strength,
+                          sc.sf_world_ambient, sc.sf_world_split)
+        return {"FINISHED"}
+
+
+class SF_OT_apply_scene(Operator):
+    """把风格套到场景里所有网格物体"""
+
+    bl_idname = "sf.apply_scene"
+    bl_label = "应用到整个场景"
+    bl_options = {"REGISTER", "UNDO"}
+
+    style: StringProperty(default="toon_ink")
+    include_world: BoolProperty(default=True, name="同时套用世界")
+
+    def execute(self, context):
+        obs = _all_scene_meshes(context)
+        if not obs:
+            self.report({"WARNING"}, "场景里没有网格物体")
+            return {"CANCELLED"}
+        ok = 0
+        for ob in obs:
+            if _apply_to_object(ob, self.style, make_new=False):
+                ok += 1
+        msg = f"{ok} 个物体 -> {self.style}"
+        if self.include_world and self.style in WORLD_BUILDERS:
+            apply_world_style(self.style, context.scene.sf_world_strength,
+                              context.scene.sf_world_ambient,
+                              context.scene.sf_world_split)
+            msg += "（含世界）"
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class SF_OT_scene_preset(Operator):
+    """一键场景预设：物体材质 + 世界 + 灯光强度 + 渲染设置"""
+
+    bl_idname = "sf.scene_preset"
+    bl_label = "场景预设一键套用"
+    bl_options = {"REGISTER", "UNDO"}
+
+    style: StringProperty(default="toon_ink")
+
+    def execute(self, context):
+        sc = context.scene
+        obs = _all_scene_meshes(context)
+        n = 0
+        for ob in obs:
+            if _apply_to_object(ob, self.style, make_new=False):
+                n += 1
+        apply_world_style(self.style, sc.sf_world_strength,
+                          sc.sf_world_ambient, sc.sf_world_split)
+
+        # 卡通类关掉环境光遮蔽/泛光会把色阶搞脏，这里统一成干净的设置
+        toon_like = {"toon_ink", "toon_soft", "toon_paint", "toon_hard",
+                     "uscomic", "jpcomic", "halftone", "woodcut", "silkscreen",
+                     "paper", "mono", "macaron", "morandi", "zen", "lowpoly"}
+        try:
+            ee = sc.eevee
+            if hasattr(ee, "use_gtao"):
+                ee.use_gtao = self.style not in toon_like
+            if hasattr(ee, "use_bloom"):
+                ee.use_bloom = self.style in {"glow", "cyberpunk", "rim", "warmcool"}
+        except Exception:
+            pass
+
+        try:
+            sc.view_settings.view_transform = "Standard" if self.style in toon_like else "AgX"
+        except Exception:
+            pass
+
+        # 卡通类材质是 Emission，强光会把它整片推到纯白（ColorRamp 顶到最亮那一档）。
+        # 所以套卡通风格时把灯压下来，让色阶有层次。
+        clamped = 0
+        if self.style in toon_like:
+            for ob in sc.objects:
+                if ob.type != "LIGHT":
+                    continue
+                try:
+                    if ob.data.energy > 2.0:
+                        ob.data.energy = 2.0
+                        clamped += 1
+                except Exception:
+                    pass
+
+        self.report({"INFO"},
+                    f"{n} 个物体 + 世界 -> {self.style}"
+                    + (f"（压了 {clamped} 盏灯）" if clamped else ""))
+        return {"FINISHED"}
+
+
+class SF_OT_world_reset(Operator):
+    """世界恢复默认（灰色环境光）"""
+
+    bl_idname = "sf.world_reset"
+    bl_label = "世界恢复默认"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        sc = context.scene
+        if sc.world is None:
+            return {"CANCELLED"}
+        nt = sc.world.node_tree
+        _clear(nt)
+        out = _w_out(nt)
+        bg = _w_bg(nt, strength=1.0)
+        _w_solid(nt, bg, (0.05, 0.05, 0.05, 1), 1.0)
+        _link(nt, bg.outputs[0], out.inputs["Surface"])
+        self.report({"INFO"}, "世界已恢复默认")
+        return {"FINISHED"}
+
+
+
 class SF_PT_main(Panel):
     bl_label = "风格工坊"
     bl_idname = "SF_PT_main"
@@ -1534,6 +1946,28 @@ class SF_PT_main(Panel):
 
         col.separator()
         col.operator("sf.lib", icon="MATERIAL", text="生成全部风格材质库")
+
+        # ---- 世界环境 ----
+        col.separator()
+        wbox = col.box()
+        wbox.label(text="世界环境", icon="WORLD")
+        wbox.prop(sc, "sf_world_strength", text="天空亮度")
+        wbox.prop(sc, "sf_world_ambient", text="环境光强")
+        wbox.prop(sc, "sf_world_split", text="天空/环境分离")
+
+        wg = wbox.column(align=True)
+        items_w = [s for s in STYLES if s[0] in WORLD_ORDER]
+        for i in range(0, len(items_w), 2):
+            r = wg.row(align=True)
+            for s2 in items_w[i:i + 2]:
+                op = r.operator("sf.apply_world", text=s2[2])
+                op.style = s2[0]
+        wbox.operator("sf.world_reset", icon="LOOP_BACK", text="世界恢复默认")
+
+        sep = col.box()
+        sep.label(text="整个场景", icon="SCENE_DATA")
+        sep.operator("sf.apply_scene", icon="MATERIAL", text="全部物体套这个风格")
+        sep.operator("sf.scene_preset", icon="SHADERFX", text="场景预设一键套用")
 
         # ---- 自定义组合 ----
         col.separator()
@@ -2071,6 +2505,10 @@ _classes = (
     SF_OT_reset,
     SF_OT_lib,
     SF_MT_styles,
+    SF_OT_apply_world,
+    SF_OT_apply_scene,
+    SF_OT_scene_preset,
+    SF_OT_world_reset,
     SF_ComboItem,
     SF_UL_combos,
     SF_OT_combo_save,
@@ -2097,6 +2535,15 @@ def register():
     bpy.types.Scene.sf_category = EnumProperty(
         name="分类", items=_cat_items, default="全部"
     )
+    bpy.types.Scene.sf_world_strength = FloatProperty(
+        name="环境强度", default=1.0, min=0.0, max=5.0)
+    bpy.types.Scene.sf_world_style = StringProperty(default="toon_soft")
+    bpy.types.Scene.sf_world_ambient = FloatProperty(
+        name="环境光强", default=0.08, min=0.0, max=2.0,
+        description="天空作为光源的强度。卡通风格要压很低，否则物体被推成纯白")
+    bpy.types.Scene.sf_world_split = BoolProperty(
+        name="天空/环境分离", default=True,
+        description="看到的是亮天空，参与照明的是暗环境（Light Path 分离）")
     bpy.types.Scene.sf_combos = bpy.props.CollectionProperty(type=SF_ComboItem)
     bpy.types.Scene.sf_combo_index = bpy.props.IntProperty(name="当前组合", default=0)
 
@@ -2136,7 +2583,7 @@ def unregister():
         bpy.app.handlers.load_post.remove(_on_load_combo_lib)
     except Exception:
         pass
-    for _p in ("sf_category", "sf_combos", "sf_combo_index"):
+    for _p in ("sf_category", "sf_combos", "sf_combo_index", "sf_world_strength", "sf_world_style", "sf_world_ambient", "sf_world_split"):
         if hasattr(bpy.types.Scene, _p):
             delattr(bpy.types.Scene, _p)
 
