@@ -30,7 +30,7 @@ Selection Vault / 选区储存   v2
 bl_info = {
     "name": "Selection Vault (选区储存)",
     "author": "Xs",
-    "version": (2, 0, 0),
+    "version": (2, 0, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar(N) > 选区 | 选择菜单",
     "description": "保存多组对象 / 顶点 / 边 / 面选区（支持多物体），一键调出；重命名、轮盘、下拉菜单、安全快捷键",
@@ -1357,25 +1357,25 @@ class SS_MT_pie(Menu):
     bl_label = "选区轮盘"
 
     def draw(self, context):
-        layout = self.layout
+        # 必须用 layout.menu_pie()（返回饼布局）；直接往 layout 上塞 operator
+        # 会变成普通菜单，项目挤在一起 / 重叠（v2.0 的 bug，v2.0.1 修复）。
+        pie = self.layout.menu_pie()
         scene = context.scene
         items = scene.selection_sets
         count = len(items)
-        # 固定第一项：保存当前（轮盘里永远能保存）
-        layout.operator("selection_sets.save_new", text="保存当前选区", icon="ADD")
-        shown = min(count, 6)
-        for i in range(shown):
+
+        # 方向顺序（Blender 饼菜单）：1 左、2 右、3 下、4 上、5 左上、6 右上、7 左下、8 右下
+        pie.operator("selection_sets.save_new", text="保存当前选区", icon="ADD")            # 左
+        pie.operator("selection_sets.list_menu", text="全部选区…", icon="COLLAPSEMENU")     # 右
+        for i in range(min(count, 6)):
             item = items[i]
-            op = layout.operator(
+            op = pie.operator(
                 "selection_sets.apply_slot",
-                text=f"{i + 1} · {item.name} ({item.count})",
+                # 不写槽位号：饼菜单右侧的数字是 Blender 内置的方向快捷键，避免混淆
+                text=f"{item.name} ({item.count})",
                 icon=_KIND_ICON.get(item.kind, "DOT"),
             )
             op.slot = i
-        if count > 6:
-            layout.operator("selection_sets.list_menu", text="更多选区…", icon="COLLAPSEMENU")
-        else:
-            layout.operator("selection_sets.list_menu", text="全部选区…", icon="COLLAPSEMENU")
 
 
 # ---------------------------------------------------------------------------
